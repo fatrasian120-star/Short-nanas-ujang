@@ -1,0 +1,110 @@
+name: render-nanas
+on:
+  workflow_dispatch:
+    inputs:
+      width:
+        description: "Lebar render (720 = disarankan, hasil akhir tetap 1080x1920)"
+        default: "720"
+      samples:
+        description: "Cycles samples"
+        default: "12"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bongkar zip dan ambil suara
+        run: |
+          unzip -q -o ./*.zip -d p
+          mkdir -p p/audio
+          voice=$(find . -path ./p -prune -o -type f \( -iname '*.mp3' -o -iname '*.wav' -o -iname '*.m4a' -o -iname '*.ogg' \) -print | head -n 1)
+          if [ -n "$voice" ]; then
+            ext="${voice##*.}"
+            cp "$voice" "p/audio/voice.${ext,,}"
+            echo "Suara dipakai: $voice"
+          else
+            echo "Tidak ada suara tambahan, memakai suara di dalam zip"
+          fi
+      - name: Pasang ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-numpy
+      - name: Sesuaikan durasi dan bagi tugas
+        id: p
+        run: |
+          python3 p/retime.py
+          python3 p/plan.py >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: timing
+          path: |
+            p/timeline.json
+            p/audio/voice.wav
+            p/audio/sfx.wav
+          if-no-files-found: warn
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o ./*.zip -d p
+      - uses: actions/download-artifact@v4
+        with:
+          name: timing
+          path: p
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Render Blender
+        if: matrix.engine == 'blender'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxrender1 libxi6 libxkbcommon0 libsm6 libxfixes3 libxxf86vm1 libegl1 libgl1
+          pip install -q bpy==5.3.1 numpy pillow scipy
+          cd p
+          python render.py --shot ${{ matrix.shot }} --range ${{ matrix.a }}:${{ matrix.b }} --out frames --width ${{ inputs.width }} --samples ${{ inputs.samples }}
+      - name: Render Three.js
+        if: matrix.engine == 'three'
+        run: |
+          pip install -q playwright
+          python -m playwright install --with-deps chromium
+          cd p
+          python render_three.py --shot ${{ matrix.shot }} --range ${{ matrix.a }}:${{ matrix.b }} --out frames --width ${{ inputs.width }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.shot }}-${{ matrix.a }}
+          path: p/frames/
+          retention-days: 3
+
+  assemble:
+    needs: render
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q -o ./*.zip -d p
+      - uses: actions/download-artifact@v4
+        with:
+          name: timing
+          path: p
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frames-*
+          path: p/frames
+          merge-multiple: true
+      - name: Gabung jadi video
+        run: |
+          which ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          python3 p/assemble.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: p/final.mp4
